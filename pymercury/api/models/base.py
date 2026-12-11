@@ -64,9 +64,62 @@ def _envelope_present(data: Dict[str, Any]) -> bool:
     return False
 
 
+# Group labels on time-of-use plans (e.g. Flex Rates), where Mercury splits
+# each period's usage across rate periods instead of actual/estimate. Each
+# group holds one SLICE of the same periods, so the groups are summed per
+# date rather than merged as separate points. Compared after normalizing
+# case, spaces and underscores (see _normalize_label).
+_RATE_PERIOD_LABELS = frozenset({'peak', 'off-peak', 'offpeak', 'shoulder'})
+
+
+def _normalize_label(label: Any) -> Any:
+    if not isinstance(label, str):
+        return label
+    return label.strip().lower().replace('_', '-').replace(' ', '-')
+
+
+def _sum_optional(values: List[Any]) -> Any:
+    """Sum the numbers present; None when none of the slices had a value."""
+    numbers = [v for v in values if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return sum(numbers) if numbers else None
+
+
+def _sum_rate_period_groups(groups: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Combine rate-period groups into one point per date.
+
+    ``consumption`` and ``cost`` are the totals across rate periods; the
+    per-period values are kept under ``rate_periods`` (keyed by Mercury's
+    label). Other fields come from the first slice seen for that date, except
+    ``freePower``, which is true if any slice was free.
+    """
+    by_date: Dict[Any, List[tuple]] = {}
+    for group in groups:
+        label = group.get('label')
+        for point in group.get('data', []) or []:
+            if isinstance(point, dict):
+                by_date.setdefault(point.get('date'), []).append((label, point))
+
+    combined: List[Dict[str, Any]] = []
+    for slices in by_date.values():
+        point = dict(slices[0][1])
+        point['consumption'] = _sum_optional([p.get('consumption') for _, p in slices])
+        point['cost'] = _sum_optional([p.get('cost') for _, p in slices])
+        if any('freePower' in p for _, p in slices):
+            point['freePower'] = any(bool(p.get('freePower')) for _, p in slices)
+        point['rate_periods'] = {
+            label: {'consumption': p.get('consumption'), 'cost': p.get('cost')}
+            for label, p in slices
+        }
+        # Rate-period groups don't say whether a reading was estimated.
+        point.setdefault('is_estimated', any(bool(p.get('is_estimated')) for _, p in slices))
+        point.setdefault('read_type', None)
+        combined.append(point)
+    return combined
+
+
 def _extract_usage_data(usage_arrays: List[Any]) -> List[Dict[str, Any]]:
     """From a list of usage groups (or a flat list of usage points), return
-    the list of individual usage points. Handles three observed shapes:
+    the list of individual usage points. Handles four observed shapes:
 
     1. ``[{"label":"actual","data":[<points>]}, {"label":"estimate",...}]``
        — merge both groups so estimated entries (Mercury's gap-fillers
@@ -76,6 +129,12 @@ def _extract_usage_data(usage_arrays: List[Any]) -> List[Dict[str, Any]]:
        ``read_type`` (raw label string) so callers can distinguish.
     2. ``[{"label":"actual","data":[<points>]}]`` with only one group.
     3. ``[<point>, <point>, ...]`` — a flat list with no group wrapper.
+    4. ``[{"label":"peak","data":[...]}, {"label":"off-peak","data":[...]}]``
+       — time-of-use plans (Flex Rates). Each group covers the same dates,
+       so they are SUMMED into one point per date (see
+       ``_sum_rate_period_groups``). Used only when the response has no
+       actual/estimate groups, so accounts that parse today are unaffected
+       and a breakdown can never be double-counted on top of a total.
     """
     if not usage_arrays:
         return []
@@ -115,6 +174,19 @@ def _extract_usage_data(usage_arrays: List[Any]) -> List[Dict[str, Any]]:
             tagged.setdefault('is_estimated', label in ('estimate', 'estimated'))
             tagged.setdefault('read_type', label)
             merged.append(tagged)
+
+    # Shape 4: time-of-use rate periods (Flex Rates). Before 1.1.6 these
+    # groups failed the allowlist above and the whole response parsed to
+    # zero points, with no error.
+    if not groups_with_data:
+        rate_groups = [
+            g for g in usage_arrays
+            if isinstance(g, dict)
+            and isinstance(g.get('data'), list)
+            and _normalize_label(g.get('label')) in _RATE_PERIOD_LABELS
+        ]
+        merged = _sum_rate_period_groups(rate_groups)
+
     merged.sort(key=lambda p: p.get('date') or '')
     return merged
 

@@ -145,6 +145,132 @@ class TestExtractUsageData:
         assert [p["consumption"] for p in result] == [10, 20]
 
 
+class TestRatePeriodGroups:
+    """Time-of-use plans (Flex Rates): usage split into peak/off-peak groups.
+
+    Before 1.1.6 these labels failed the actual/estimate allowlist, so the
+    response parsed to zero points with no error (home-assistant-mercury-co-nz
+    #35). The groups cover the same dates and must be SUMMED per date.
+    """
+
+    # Shape reported on a Flex Rates account (values from the report).
+    FLEX_RESPONSE = {
+        "serviceType": "Electricity",
+        "usagePeriod": "Daily",
+        "startDate": "2026-11-28T00:00:00+13:00",
+        "endDate": "2026-11-29T00:00:00+13:00",
+        "annotations": [],
+        "averageTemperature": None,
+        "usage": [
+            {"label": "peak", "data": [
+                {"date": "2026-11-28T00:00:00+13:00", "invoiceFrom": None, "invoiceTo": None,
+                 "cost": 4.12, "consumption": 7.87, "freePower": False, "freePowerDays": None},
+                {"date": "2026-11-29T00:00:00+13:00", "invoiceFrom": None, "invoiceTo": None,
+                 "cost": 3.00, "consumption": 6.00, "freePower": False, "freePowerDays": None},
+            ]},
+            {"label": "off-peak", "data": [
+                {"date": "2026-11-28T00:00:00+13:00", "invoiceFrom": None, "invoiceTo": None,
+                 "cost": 4.61, "consumption": 13.98, "freePower": False, "freePowerDays": None},
+                {"date": "2026-11-29T00:00:00+13:00", "invoiceFrom": None, "invoiceTo": None,
+                 "cost": 2.00, "consumption": 10.00, "freePower": False, "freePowerDays": None},
+            ]},
+        ],
+    }
+
+    def test_flex_response_sums_peak_and_off_peak_per_date(self):
+        usage = ElectricityUsage(self.FLEX_RESPONSE)
+        assert usage.data_points == 2
+        first, second = usage.daily_usage
+        assert first["date"] == "2026-11-28T00:00:00+13:00"
+        assert first["consumption"] == pytest.approx(21.85)
+        assert first["cost"] == pytest.approx(8.73)
+        assert second["consumption"] == pytest.approx(16.0)
+        assert usage.total_usage == pytest.approx(37.85)
+        assert usage.total_cost == pytest.approx(13.73)
+        assert first["is_estimated"] is False
+        assert first["read_type"] is None
+        assert first["free_power"] is False
+
+    def test_per_period_breakdown_is_kept(self):
+        usage = ElectricityUsage(self.FLEX_RESPONSE)
+        assert usage.usage_data[0]["rate_periods"] == {
+            "peak": {"consumption": 7.87, "cost": 4.12},
+            "off-peak": {"consumption": 13.98, "cost": 4.61},
+        }
+
+    def test_consumption_periods_has_one_entry_per_date(self):
+        usage = ElectricityUsage(self.FLEX_RESPONSE)
+        periods = usage.consumption_periods
+        assert [p["consumption"] for p in periods] == [pytest.approx(21.85), pytest.approx(16.0)]
+
+    @pytest.mark.parametrize("label", ["Peak", "OFF-PEAK", "off peak", "off_peak", "offpeak", " shoulder "])
+    def test_label_variants_recognised(self, label):
+        groups = [{"label": label, "data": [{"date": "2026-01-01", "consumption": 2, "cost": 1}]}]
+        result = _extract_usage_data(groups)
+        assert len(result) == 1
+        assert result[0]["rate_periods"] == {label: {"consumption": 2, "cost": 1}}
+
+    def test_dates_missing_from_one_group_are_kept(self):
+        groups = [
+            {"label": "peak", "data": [{"date": "2026-01-01", "consumption": 1, "cost": 0.5},
+                                       {"date": "2026-01-02", "consumption": 2, "cost": 1}]},
+            {"label": "off-peak", "data": [{"date": "2026-01-02", "consumption": 3, "cost": 1}]},
+        ]
+        result = _extract_usage_data(groups)
+        assert [(p["date"], p["consumption"]) for p in result] == [
+            ("2026-01-01", 1), ("2026-01-02", 5),
+        ]
+
+    def test_ignored_when_actual_groups_present(self):
+        # A breakdown next to an actual total must never be added on top of
+        # it. Accounts that already parse keep exactly their old output.
+        groups = [
+            {"label": "actual", "data": [{"date": "2026-01-01", "consumption": 10, "cost": 4}]},
+            {"label": "peak", "data": [{"date": "2026-01-01", "consumption": 6, "cost": 3}]},
+            {"label": "off-peak", "data": [{"date": "2026-01-01", "consumption": 4, "cost": 1}]},
+        ]
+        result = _extract_usage_data(groups)
+        assert [p["consumption"] for p in result] == [10]
+        assert "rate_periods" not in result[0]
+
+    def test_unknown_labels_still_skipped_alongside_rate_groups(self):
+        groups = [
+            {"label": "summary", "data": [{"date": "2026-01-01", "consumption": 999}]},
+            {"label": 7, "data": [{"date": "2026-01-01", "consumption": 888}]},
+            {"label": "peak", "data": [{"date": "2026-01-01", "consumption": 1, "cost": 1}]},
+        ]
+        result = _extract_usage_data(groups)
+        assert [p["consumption"] for p in result] == [1]
+
+    def test_missing_values_stay_none_and_free_power_is_any(self):
+        groups = [
+            {"label": "peak", "data": [
+                {"date": "2026-01-01", "consumption": None, "cost": None, "freePower": False},
+                "junk",
+            ]},
+            {"label": "off-peak", "data": [
+                {"date": "2026-01-01", "consumption": None, "cost": 1.5, "freePower": True},
+            ]},
+        ]
+        (point,) = _extract_usage_data(groups)
+        assert point["consumption"] is None
+        assert point["cost"] == 1.5
+        assert point["freePower"] is True
+
+    def test_points_without_free_power_field_do_not_gain_one(self):
+        groups = [{"label": "peak", "data": [{"date": "2026-01-01", "consumption": 1}]}]
+        (point,) = _extract_usage_data(groups)
+        assert "freePower" not in point
+
+    def test_server_sent_estimate_flag_is_kept(self):
+        groups = [
+            {"label": "peak", "data": [{"date": "2026-01-01", "consumption": 1, "is_estimated": True}]},
+            {"label": "off-peak", "data": [{"date": "2026-01-01", "consumption": 2}]},
+        ]
+        (point,) = _extract_usage_data(groups)
+        assert point["is_estimated"] is True
+
+
 class TestExtractUsageArraysNestedNonDict:
     """Cover the `if isinstance(nested, dict)` False branch in _extract_usage_arrays."""
 
